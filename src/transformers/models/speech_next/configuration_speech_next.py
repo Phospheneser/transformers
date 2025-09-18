@@ -156,15 +156,15 @@ class SpeechNextConfig(PretrainedConfig):
 
     def __init__(
         self,
-        vocab_size=151936,
+        vocab_size=151680,
         hidden_size=4096,
-        intermediate_size=22016,
-        num_hidden_layers=32,
+        intermediate_size=12288,
+        num_hidden_layers=36,
         num_attention_heads=32,
-        num_key_value_heads=32,
+        num_key_value_heads=8,
         head_dim=128,
         hidden_act="silu",
-        max_position_embeddings=32768,
+        max_position_embeddings=40960,
         initializer_range=0.02,
         rms_norm_eps=1e-6,
         use_cache=True,
@@ -173,12 +173,21 @@ class SpeechNextConfig(PretrainedConfig):
         rope_scaling=None,
         attention_bias=False,
         use_sliding_window=False,
-        sliding_window=4096,
-        max_window_layers=28,
+        sliding_window=None,
+        max_window_layers=None,
         layer_types=None,
         attention_dropout=0.0,
+        
+        audio_vocab_size=None,
+        modality_pad_token_id=0,
+        sosp_token_id=None,
+        eosp_token_id=None,
+        num_shared_layers=32,
+        num_modality_layers=4,
+        
         **kwargs,
     ):
+        assert num_shared_layers + num_modality_layers == num_hidden_layers, f"num_shared_layers ({num_shared_layers}) + num_modality_layers ({num_modality_layers}) must equal to num_hidden_layers ({num_hidden_layers})"
         self.vocab_size = vocab_size
         self.max_position_embeddings = max_position_embeddings
         self.hidden_size = hidden_size
@@ -188,6 +197,14 @@ class SpeechNextConfig(PretrainedConfig):
         self.use_sliding_window = use_sliding_window
         self.sliding_window = sliding_window if self.use_sliding_window else None
         self.max_window_layers = max_window_layers
+        
+        self.audio_vocab_size = audio_vocab_size
+        self.modality_pad_token_id = int(modality_pad_token_id)
+        self.sosp_token_id = None if sosp_token_id is None else int(sosp_token_id)
+        self.eosp_token_id = None if eosp_token_id is None else int(eosp_token_id)
+        self.num_shared_layers = int(num_shared_layers)
+        self.num_modality_layers = int(num_modality_layers)
+
 
         # for backward compatibility
         if num_key_value_heads is None:

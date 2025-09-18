@@ -19,7 +19,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Callable, Optional, Union
+from typing import Callable, Optional, Union, Dict, List
 
 import torch
 from torch import nn
@@ -45,6 +45,56 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import check_model_inputs
 from .configuration_speech_next import SpeechNextConfig
 
+
+
+class SpeechNextModelOutputWithPast(BaseModelOutputWithPast):
+    """SpeechNext 模型输出，包含各模态的 last_hidden_state 字典
+    
+    Args:
+        last_hidden_state (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`):
+            Sequence of hidden-states at the output of the last layer of the model.
+        past_key_values (`tuple(tuple(torch.FloatTensor))`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
+            Tuple of `tuple(torch.FloatTensor)` of length `config.n_layers`, with each tuple having 2 tensors of shape
+            `(batch_size, num_heads, sequence_length, embed_size_per_head)`)
+            Contains pre-computed hidden-states (key and values in the self-attention blocks) that can be used (see
+            `past_key_values` input) to speed up sequential decoding.
+        last_hidden_state_dict (`Dict[str, torch.FloatTensor]`, *optional*):
+            Dictionary containing hidden states for each modality. Keys are modality names (e.g., "text", "audio")
+            and values are tensors of shape `(batch_size, sequence_length, hidden_size)`.
+        attentions (`tuple(torch.FloatTensor)`, *optional*, returned when `output_attentions=True` is passed or when `config.output_attentions=True`):
+            Tuple of `torch.FloatTensor` (one for each layer) of shape `(batch_size, num_heads, sequence_length, sequence_length)`.
+            Attentions weights after the attention softmax, used to compute the weighted average in the self-attention heads.
+    """
+    last_hidden_state_dict: Optional[Dict[str, torch.Tensor]] = None
+
+
+class SpeechNextCausalLMOutputWithPast(CausalLMOutputWithPast):
+    """SpeechNext 因果语言模型输出，包含各模态的 hidden_states 字典
+    
+    Args:
+        loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
+            Language modeling loss (for next-token prediction).
+        logits (`torch.FloatTensor` of shape `(batch_size, sequence_length, config.vocab_size)`):
+            Prediction scores of the language modeling head (scores for each vocabulary token before SoftMax).
+        past_key_values (`tuple(tuple(torch.FloatTensor))`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
+            Tuple of `tuple(torch.FloatTensor)` of length `config.n_layers`, with each tuple having 2 tensors of shape
+            `(batch_size, num_heads, sequence_length, embed_size_per_head)`)
+            Contains pre-computed hidden-states (key and values in the self-attention blocks) that can be used (see
+            `past_key_values` input) to speed up sequential decoding.
+        hidden_states (`Dict[str, torch.FloatTensor]`, *optional*):
+            Dictionary containing hidden states for each modality. Keys are modality names (e.g., "text", "audio")
+            and values are tensors of shape `(batch_size, sequence_length, hidden_size)`.
+        attentions (`tuple(torch.FloatTensor)`, *optional*, returned when `output_attentions=True` is passed or when `config.output_attentions=True`):
+            Tuple of `torch.FloatTensor` (one for each layer) of shape `(batch_size, num_heads, sequence_length, sequence_length)`.
+            Attentions weights after the attention softmax, used to compute the weighted average in the self-attention heads.
+    """
+    hidden_states: Optional[Dict[str, torch.Tensor]] = None
+    audio_loss: Optional[torch.FloatTensor] = None
+    audio_logits: Optional[torch.FloatTensor] = None
+    text_loss: Optional[torch.FloatTensor] = None
+    text_logits: Optional[torch.FloatTensor] = None
+    text_hidden_states: Optional[torch.FloatTensor] = None
+    audio_hidden_states: Optional[torch.FloatTensor] = None
 
 @use_kernel_forward_from_hub("RMSNorm")
 class SpeechNextRMSNorm(nn.Module):
@@ -279,6 +329,49 @@ class SpeechNextDecoderLayer(GradientCheckpointingLayer):
         return hidden_states
 
 
+class SpeechNextTransformerBlock(nn.Module):
+    """一段连续的 Transformer 层列表，管理自身 attention 类型与 KV cache 层索引偏移。"""
+
+    def __init__(self, config: SpeechNextConfig, start_idx: int, num_layers: int):
+        super().__init__()
+        self.start_idx = start_idx
+        self.num_layers = num_layers
+        self.layers = nn.ModuleList(
+            [SpeechNextDecoderLayer(config, layer_idx=start_idx + i) for i in range(num_layers)]
+        )
+        self.config = config
+        self.has_sliding_layers = "sliding_attention" in config.layer_types
+
+    def _mask_for_layer(self, causal_masks: dict[str, torch.Tensor], layer_type: str) -> torch.Tensor:
+        return causal_masks["sliding_attention" if layer_type == "sliding_attention" else "full_attention"]
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        causal_masks: dict[str, torch.Tensor],
+        position_ids: torch.LongTensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        past_key_values: Optional[Cache],
+        use_cache: bool,
+        cache_position: torch.LongTensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        for i, decoder_layer in enumerate(self.layers):
+            layer_type = self.config.layer_types[self.start_idx + i]
+            hidden_states = decoder_layer(
+                hidden_states,
+                attention_mask=self._mask_for_layer(causal_masks, layer_type),
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                use_cache=use_cache,
+                cache_position=cache_position,
+                position_embeddings=position_embeddings,
+                **kwargs,
+            )
+        return hidden_states
+
+
 @auto_docstring
 class SpeechNextPreTrainedModel(PreTrainedModel):
     config: SpeechNextConfig
@@ -338,17 +431,38 @@ class SpeechNextRotaryEmbedding(nn.Module):
 class SpeechNextModel(SpeechNextPreTrainedModel):
     def __init__(self, config: SpeechNextConfig):
         super().__init__(config)
+        self.config=config
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
 
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, self.padding_idx)
-        self.layers = nn.ModuleList(
-            [SpeechNextDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
-        )
-        self.norm = SpeechNextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.audio_embed = nn.Embedding(config.audio_vocab_size, config.hidden_size)
         self.rotary_emb = SpeechNextRotaryEmbedding(config=config)
         self.gradient_checkpointing = False
         self.has_sliding_layers = "sliding_attention" in self.config.layer_types
+        
+        # Blocks
+        self.shared_block = SpeechNextTransformerBlock(config, start_idx=0, num_layers=config.num_shared_layers)
+        self.text_block = SpeechNextTransformerBlock(
+            config, start_idx=config.num_shared_layers, num_layers=config.num_modality_layers
+        )
+        self.audio_block = SpeechNextTransformerBlock(
+            config, start_idx=config.num_shared_layers, num_layers=config.num_modality_layers
+        )
+
+        # Modality-specific final norms
+        self.text_norm = SpeechNextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.audio_norm = SpeechNextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+        # register
+        self.modality_blocks = {
+            "text": self.text_block,
+            "audio": self.audio_block,
+        }
+        self.modality_norms = {
+            "text": self.text_norm,
+            "audio": self.audio_norm,
+        }
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -357,23 +471,56 @@ class SpeechNextModel(SpeechNextPreTrainedModel):
     @auto_docstring
     def forward(
         self,
+        modalities: List[str],
         input_ids: Optional[torch.LongTensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
-        past_key_values: Optional[Cache] = None,
+        past_key_values: Optional[dict] = None,
         inputs_embeds: Optional[torch.FloatTensor] = None,
         use_cache: Optional[bool] = None,
         cache_position: Optional[torch.LongTensor] = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPast:
+    ) -> SpeechNextModelOutputWithPast:
+        r"""
+        Args:
+            modalities (List[str]):
+                modality which you want to generate in this forward
+        """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
         if inputs_embeds is None:
-            inputs_embeds = self.embed_tokens(input_ids)
+            if input_ids is None:
+                raise ValueError("require input_ids (packed or text-only)")
+
+            if input_ids is not None and input_ids.dim() == 3 and input_ids.shape[1] == 2:
+                text_ids = input_ids[:, 0, :]
+                audio_ids_packed = input_ids[:, 1, :]
+                pad_id = int(getattr(self.config, "modality_pad_token_id", 0))
+                assert pad_id != 0, "got empty pad id"
+                mask = (text_ids != pad_id).to(torch.int)
+
+                # 安全替换 pad
+                text_ids_safe = torch.where(
+                    text_ids == pad_id,
+                    torch.tensor(0, dtype=text_ids.dtype, device=text_ids.device),
+                    text_ids,
+                )
+
+                text_embeds = self.embed_tokens(text_ids_safe)
+                audio_embeds = self.audio_embed(audio_ids_packed)
+                inputs_embeds = text_embeds * mask.unsqueeze(-1) + audio_embeds * (1 - mask.unsqueeze(-1))
+                del text_embeds, audio_embeds
+            elif input_ids is not None:
+                # 纯文本
+                inputs_embeds = self.embed_tokens(input_ids)
+            else:
+                raise ValueError("invalid inputs for embedding construction")
 
         if use_cache and past_key_values is None:
-            past_key_values = DynamicCache(config=self.config)
+            caches = {name: DynamicCache(config=self.config) for name in self.modality_blocks.keys()}
+            caches["shared"] = DynamicCache(config=self.config)
+            past_key_values = caches
 
         if cache_position is None:
             past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
@@ -407,37 +554,61 @@ class SpeechNextModel(SpeechNextPreTrainedModel):
 
         # create position embeddings to be shared across the decoder layers
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        
+        # shared block
+        hidden_states = self.shared_block(
+            hidden_states,
+            causal_masks=causal_mask_mapping,
+            position_ids=position_ids,
+            position_embeddings=position_embeddings,
+            past_key_values=None if not use_cache else past_key_values["shared"],
+            use_cache=bool(use_cache),
+            cache_position=cache_position,
+            **kwargs,
+        )
 
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
-            hidden_states = decoder_layer(
+        # 为每个模态生成 hidden states
+        last_hidden_state_dict = {}
+        for modality in modalities:
+            mod_block = self._route_block(modality)
+            mod_norm = self._route_final_layer_norm(modality)
+            mod_cache = None if not use_cache else past_key_values[modality]
+            
+            mod_hidden_states = mod_block(
                 hidden_states,
-                attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                causal_masks=causal_masks,
                 position_ids=position_ids,
-                past_key_values=past_key_values,
-                use_cache=use_cache,
-                cache_position=cache_position,
                 position_embeddings=position_embeddings,
+                past_key_values=mod_cache,
+                use_cache=bool(use_cache),
+                cache_position=cache_position,
                 **kwargs,
             )
+            mod_hidden_states = mod_norm(mod_hidden_states)
+            last_hidden_state_dict[modality] = mod_hidden_states
 
-        hidden_states = self.norm(hidden_states)
-        return BaseModelOutputWithPast(
-            last_hidden_state=hidden_states,
+        return SpeechNextModelOutputWithPast(
+            last_hidden_state=hidden_states,  
+            last_hidden_state_dict=last_hidden_state_dict,
             past_key_values=past_key_values if use_cache else None,
         )
 
-
 @auto_docstring
 class SpeechNextForCausalLM(SpeechNextPreTrainedModel, GenerationMixin):
-    _tied_weights_keys = ["lm_head.weight"]
-    _tp_plan = {"lm_head": "colwise_rep"}
-    _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}
+    _tied_weights_keys = ["text_lm_head.weight", "audio_lm_head.weight"]
+    _tp_plan = {"text_lm_head": "colwise_rep", "audio_lm_head": "colwise_rep"}
+    _pp_plan = {"text_lm_head": (["hidden_states"], ["logits"]), "audio_lm_head": (["hidden_states"], ["logits"])}
 
     def __init__(self, config):
         super().__init__(config)
         self.model = SpeechNextModel(config)
         self.vocab_size = config.vocab_size
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.text_lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.audio_lm_head = nn.Linear(config.hidden_size, config.audio_vocab_size, bias=False)
+        self.modality_lm_head = {
+            "text": self.text_lm_head,
+            "audio": self.audio_lm_head,
+        }
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -449,16 +620,16 @@ class SpeechNextForCausalLM(SpeechNextPreTrainedModel, GenerationMixin):
         input_ids: Optional[torch.LongTensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
-        past_key_values: Optional[Cache] = None,
+        past_key_values: Optional[dict] = None,
         inputs_embeds: Optional[torch.FloatTensor] = None,
         labels: Optional[torch.LongTensor] = None,
         use_cache: Optional[bool] = None,
         cache_position: Optional[torch.LongTensor] = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> CausalLMOutputWithPast:
+    ) -> SpeechNextCausalLMOutputWithPast:
         r"""
-        labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
+        labels (`torch.LongTensor` of shape `(batch_size, 2, sequence_length)` or `(batch_size, 2*sequence_length)`, *optional*):
             Labels for computing the masked language modeling loss. Indices should either be in `[0, ...,
             config.vocab_size]` or -100 (see `input_ids` docstring). Tokens with indices set to `-100` are ignored
             (masked), the loss is only computed for the tokens with labels in `[0, ..., config.vocab_size]`.
@@ -479,7 +650,12 @@ class SpeechNextForCausalLM(SpeechNextPreTrainedModel, GenerationMixin):
         >>> tokenizer.batch_decode(generate_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
         "Hey, are you conscious? Can you talk to me?\nI'm not conscious, but I can talk to you."
         ```"""
-        outputs: BaseModelOutputWithPast = self.model(
+        if input_ids is not None and input_ids.dim() == 2:
+            B = input_ids.shape[0]
+            input_ids.reshape([B, 2, -1])
+            
+        outputs: SpeechNextModelOutputWithPast = self.model(
+            modalities=["text", "audio"],
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -489,23 +665,37 @@ class SpeechNextForCausalLM(SpeechNextPreTrainedModel, GenerationMixin):
             cache_position=cache_position,
             **kwargs,
         )
-
-        hidden_states = outputs.last_hidden_state
+        text_hidden_states = outputs.last_hidden_state_dict["text"]
+        audio_hidden_states = outputs.last_hidden_state_dict["audio"]
         # Only compute necessary logits, and do not upcast them to float if we are not computing the loss
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-        logits = self.lm_head(hidden_states[:, slice_indices, :])
+        text_logits = self.self.modality_lm_head["text"](text_hidden_states[:, slice_indices, :])
+        audio_logits = self.self.modality_lm_head["audio"](audio_hidden_states[:, slice_indices, :])
 
-        loss = None
+        text_loss = None
+        audio_loss = None
         if labels is not None:
-            loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.vocab_size, **kwargs)
+            if labels.dim() == 2:
+                B = labels.shape[0]
+                labels.reshape([B, 2, -1])
+            text_labels = labels[:,0,:]
+            audio_labels = labels[:,1,:]
+            text_loss = self.loss_function(logits=text_logits, labels=text_labels, vocab_size=self.config.vocab_size, **kwargs)
+            audio_loss = self.loss_function(logits=audio_logits, labels=audio_labels, vocab_size=self.config.vocab_size, **kwargs)
 
-        return CausalLMOutputWithPast(
-            loss=loss,
-            logits=logits,
+        return SpeechNextCausalLMOutputWithPast(
+            text_loss=text_loss,
+            audio_loss=audio_loss,
+            text_logits=text_logits,
+            audio_logits=audio_logits,
             past_key_values=outputs.past_key_values,
-            hidden_states=outputs.hidden_states,
+            text_hidden_states=text_hidden_states,
+            audio_hidden_states=audio_hidden_states,
             attentions=outputs.attentions,
         )
+
+    
+
 
 
 class SpeechNextForSequenceClassification(GenericForSequenceClassification, SpeechNextPreTrainedModel):
